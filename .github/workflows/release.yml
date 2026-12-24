@@ -1,0 +1,54 @@
+name: Android release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager --install 'platforms;android-37.0' 'build-tools;36.0.0'
+      - name: Test, lint and build
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
+      - name: Sign and verify APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+(\.[0-9]+){1,2}$ ]]
+          umask 077
+          key="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$key"' EXIT
+          printf %s "$KEYSTORE_BASE64" | base64 --decode > "$key"
+          apk="APKextractor-${GITHUB_REF_NAME}.apk"
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$signer" sign --ks "$key" --ks-key-alias apkextractor \
+            --ks-pass env:KEYSTORE_PASSWORD --out "$apk" \
+            app/build/outputs/apk/release/app-release-unsigned.apk
+          "$signer" verify --verbose --print-certs "$apk"
+          sha256sum "$apk" > "$apk.sha256"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk="APKextractor-${GITHUB_REF_NAME}.apk"
+          gh release create "$GITHUB_REF_NAME" "$apk" "$apk.sha256" \
+            --verify-tag --title "APK Extractor $GITHUB_REF_NAME" \
+            --notes "Signed APK for Android 11 and newer. Install the .apk file. Split app backups are ZIP archives and require a split-aware installer."
